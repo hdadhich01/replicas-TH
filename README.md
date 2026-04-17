@@ -10,6 +10,8 @@ memory search jsonb
 memory dream apply --apply # prune drift
 ```
 
+quick note: `docs/` stuff I used to build this with CC; `ONBOARDING.md` made CC explain the whole codebase after finishing; `code_explain.md` made it explain individual shell files and funcs within em
+
 ---
 
 ## What is this?
