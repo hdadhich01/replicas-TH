@@ -1,0 +1,5 @@
+.memory-vault/
+.tmp-vault/
+*.swp
+*.bak
+.DS_Store

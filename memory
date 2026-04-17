@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# memory — long-term filesystem memory for sandboxed coding agents.
+#
+#   memory init                          # Set up vault at $MEMORY_VAULT
+#   memory write <content> [flags]       # Create an entry
+#   memory recall <ref>                  # Cat an entry (path or id)
+#   memory search <query> [flags]        # Search vault
+#   memory list [flags]                  # List entries
+#   memory update <ref> <key> <value>    # Modify frontmatter
+#   memory deprecate <ref> [<successor>] # Mark deprecated (+ link)
+#   memory dream [subcmd] [--apply]      # Reflection / GC
+#   memory status                        # Vault stats
+#   memory help [cmd]                    # Show help
+#
+# Environment:
+#   MEMORY_VAULT       Path to the vault (default: ~/.memory-vault)
+#   MEMORY_AGENT_ID    Override this agent's identity
+#   MEMORY_LIB         Override lib dir (default: alongside this script)
+
+set -euo pipefail
+
+# Resolve the real script dir even through symlinks so `install.sh` can
+# drop a link into ~/.local/bin without breaking the `source` calls.
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$( cd -P "$( dirname "$_src" )" && pwd )"
+  _src="$(readlink "$_src")"
+  [ "${_src:0:1}" = "/" ] || _src="$_dir/$_src"
+done
+SCRIPT_DIR="$( cd -P "$( dirname "$_src" )" && pwd )"
+
+export MEMORY_LIB="${MEMORY_LIB:-$SCRIPT_DIR/lib}"
+
+# shellcheck source=lib/common.sh
+source "$MEMORY_LIB/common.sh"
+# shellcheck source=lib/frontmatter.sh
+source "$MEMORY_LIB/frontmatter.sh"
+# shellcheck source=lib/vault.sh
+source "$MEMORY_LIB/vault.sh"
+# shellcheck source=lib/search.sh
+source "$MEMORY_LIB/search.sh"
+# shellcheck source=lib/dream.sh
+source "$MEMORY_LIB/dream.sh"
+
+cmd_help() {
+  cat <<'EOF'
+memory — long-term filesystem memory for sandboxed coding agents
+
+Usage:
+  memory init                             Initialize a vault
+  memory read [shared|this-agent|all]     Agent boot briefing (ARCH + DECISIONS + recent)
+  memory recent [--hours N] [--scope s]   Entries touched in the last N hours
+  memory write <content> [flags]          Create an entry
+  memory recall <ref>                     Cat an entry (vault-relative path or id)
+  memory search <query> [flags]           Search vault bodies + frontmatter
+  memory list [flags]                     List entries in scope
+  memory update <ref> <key> <value>       Modify one frontmatter field
+  memory deprecate <ref> [<successor>]    Mark deprecated (optionally link)
+  memory dream [scan|apply|prompt]        Reflection / GC
+  memory status                           Vault stats
+  memory doctor                           Check deps + environment + vault health
+  memory help [cmd]                       This text
+
+Common flags for write/search/list:
+  --tags a,b,c         Comma-separated tags
+  --confidence 0.8     Float 0..1 (write only)
+  --ttl 90             Days (write only)
+  --scope shared|private|this-agent|all
+  --title "..."        Override auto-title
+  --path p/foo.md      Vault-relative path override (write only)
+  --tag t              Filter by a single tag (search/list)
+  --status s           Filter by status (search/list)
+  --min-conf 0.5       Minimum confidence (search/list)
+  --limit N            Max hits (search/list)
+
+Environment:
+  MEMORY_VAULT     Vault root (default: ~/.memory-vault)
+  MEMORY_AGENT_ID  Explicit agent identity (else: ~/.config/memory/agent-id)
+
+Examples:
+  memory init
+  memory write "Chose PostgreSQL for its JSONB support" \
+      --tags decision,db --scope shared --confidence 0.9
+  memory search postgres --scope shared
+  memory dream --apply
+EOF
+}
+
+# parse_flags — consume args, set MEM_* exports, fill POSITIONAL[] globally.
+#
+# Must run in the current shell (not a subshell/process-substitution) so the
+# exports stick. Callers read POSITIONAL afterwards.
+POSITIONAL=()
+parse_flags() {
+  POSITIONAL=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tags)       MEM_TAGS="$2"; shift 2 ;;
+      --tag)        MEM_TAG="$2"; shift 2 ;;
+      --confidence) MEM_CONFIDENCE="$2"; shift 2 ;;
+      --ttl)        MEM_TTL="$2"; shift 2 ;;
+      --scope)      MEM_SCOPE="$2"; shift 2 ;;
+      --title)      MEM_TITLE="$2"; shift 2 ;;
+      --path)       MEM_PATH="$2"; shift 2 ;;
+      --status)     MEM_STATUS="$2"; shift 2 ;;
+      --min-conf)   MEM_MIN_CONF="$2"; shift 2 ;;
+      --limit)      MEM_LIMIT="$2"; shift 2 ;;
+      --apply)      MEM_DREAM_APPLY=1; shift ;;
+      --hours)      MEM_HOURS="$2"; shift 2 ;;
+      --)           shift; while [ $# -gt 0 ]; do POSITIONAL+=("$1"); shift; done ;;
+      -)            POSITIONAL+=("$1"); shift ;;   # stdin sentinel, not a flag
+      -*)           mem_die "unknown flag: $1" ;;
+      *)            POSITIONAL+=("$1"); shift ;;
+    esac
+  done
+  export MEM_TAGS MEM_TAG MEM_CONFIDENCE MEM_TTL MEM_SCOPE \
+         MEM_TITLE MEM_PATH MEM_STATUS MEM_MIN_CONF MEM_LIMIT MEM_DREAM_APPLY \
+         MEM_HOURS
+}
+
+cmd_init() { mem_vault_init; }
+
+cmd_write() {
+  parse_flags "$@"
+  [ "${#POSITIONAL[@]}" -ge 1 ] || mem_die "write: content required"
+  local content
+  if [ "${#POSITIONAL[@]}" -eq 1 ] && [ "${POSITIONAL[0]}" = "-" ]; then
+    content="$(cat)"   # read from stdin
+  else
+    content="${POSITIONAL[*]}"
+  fi
+  MEM_CONTENT="$content" mem_write
+}
+
+cmd_recall() {
+  parse_flags "$@"
+  [ "${#POSITIONAL[@]}" -ge 1 ] || mem_die "recall: <ref> required"
+  mem_recall "${POSITIONAL[0]}"
+}
+
+cmd_search() {
+  parse_flags "$@"
+  local q=""
+  [ "${#POSITIONAL[@]}" -ge 1 ] && q="${POSITIONAL[*]}"
+  mem_search "$q" || mem_log_warn "no matches"
+}
+
+cmd_list() {
+  parse_flags "$@"
+  mem_list || mem_log_warn "vault is empty"
+}
+
+cmd_read() {
+  parse_flags "$@"
+  local scope="${POSITIONAL[0]:-shared}"
+  mem_read "$scope"
+}
+
+cmd_recent() {
+  parse_flags "$@"
+  mem_recent || mem_log_warn "no recent activity in last ${MEM_HOURS:-24}h"
+}
+
+cmd_update() {
+  parse_flags "$@"
+  [ "${#POSITIONAL[@]}" -ge 3 ] || mem_die "update: <ref> <key> <value>"
+  mem_update "${POSITIONAL[0]}" "${POSITIONAL[1]}" "${POSITIONAL[2]}"
+}
+
+cmd_deprecate() {
+  parse_flags "$@"
+  [ "${#POSITIONAL[@]}" -ge 1 ] || mem_die "deprecate: <ref>"
+  mem_deprecate "${POSITIONAL[0]}" "${POSITIONAL[1]:-}"
+}
+
+cmd_dream() {
+  local sub="${1:-apply}"
+  shift || true
+  parse_flags "$@"
+  case "$sub" in
+    scan)   mem_dream_scan ;;
+    apply)  mem_dream_apply ;;
+    prompt) mem_dream_prompt ;;
+    *)      mem_die "dream: unknown subcommand: $sub (scan|apply|prompt)" ;;
+  esac
+}
+
+cmd_status() { mem_status; }
+
+cmd_doctor() { mem_doctor; }
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+  case "$cmd" in
+    init)       cmd_init ;;
+    write)      cmd_write "$@" ;;
+    recall)     cmd_recall "$@" ;;
+    read)       cmd_read "$@" ;;
+    recent)     cmd_recent "$@" ;;
+    search)     cmd_search "$@" ;;
+    list)       cmd_list "$@" ;;
+    update)     cmd_update "$@" ;;
+    deprecate)  cmd_deprecate "$@" ;;
+    dream)      cmd_dream "$@" ;;
+    status)     cmd_status ;;
+    doctor)     cmd_doctor ;;
+    help|-h|--help) cmd_help ;;
+    *)          mem_log_err "unknown command: $cmd"; cmd_help; exit 1 ;;
+  esac
+}
+
+main "$@"
